@@ -1,0 +1,156 @@
+# rillh.rill - turn a simple C header into an intermediary BALL header.
+#
+# A .rillh file is ordinary BALL source.  It defines one function per C
+# declaration and may contain link directives:
+#
+#   # rillh-link: m
+#   # rillh-cxx
+#
+# This first slice reads simple numeric C prototypes of the form
+#   double name(double a, double b);
+# and emits BALL wrappers that call the numeric bridge c_call_num.  For a
+# complex system header, use a native .rillh header in headers/ instead.
+#
+# CLI:
+#   python3 ball subprojects/compiler/rillh.rill HEADER [OUTPUT] [--link LIB] [--cxx]
+#   python3 ball subprojects/compiler/rillh.rill - < header.h
+
+def choose = fn(flag, yes, no) => at(flag, no, [no, yes])
+def one_of = fn(x, xs) => xs |> any(fn(y) => y == x)
+def is_space = fn(c) => one_of(c, [" ", "\t", "\n", "\r"])
+def is_ident_start = fn(c) =>
+  one_of(c, chars("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"))
+def is_digit = fn(c) => one_of(c, chars("0123456789"))
+def is_ident_char = fn(c) => max(is_ident_start(c), is_digit(c))
+def is_symbol = fn(c) => one_of(c, chars("(),;*"))
+def is_ident = fn(tok) =>
+  (length(tok) > 0) * is_ident_start(first("", tok))
+def starts_with = fn(prefix, s) =>
+  let n = length(prefix) in
+  (length(s) >= n) * (take(n, s) == prefix)
+
+# ---------------------------------------------------------------------------
+# Tokenizer and simple declaration scanner
+# ---------------------------------------------------------------------------
+
+def flush_cur = fn(st) =>
+  choose(length(st.cur) > 0,
+    {tokens: st.tokens ++ [st.cur], cur: ""},
+    st)
+
+def tok_step = fn(st, c) =>
+  choose(is_ident_char(c),
+    {tokens: st.tokens, cur: st.cur ++ c},
+    let flushed = flush_cur(st) in
+    choose(is_symbol(c),
+      {tokens: flushed.tokens ++ [c], cur: ""},
+      {tokens: flushed.tokens, cur: ""}))
+
+def tokenize = fn(text) =>
+  let st = text |> chars |> foldl(tok_step, {tokens: [], cur: ""}) in
+  flush_cur(st).tokens
+
+def no_preprocessor = fn(text) =>
+  text |> split("\n")
+    |> keep(fn(line) => 1 - starts_with("#", trim(line)))
+    |> join("\n")
+
+def reset_scan = fn(s) =>
+  {phase: 0, name: "", argc: 0, out: s.out, seen: s.seen}
+
+def start_double = fn(s) =>
+  {phase: 1, name: "", argc: 0, out: s.out, seen: s.seen}
+
+def emit_func = fn(s) =>
+  let fresh = has(s.name, s.seen) == 0 in
+  {
+    phase: 4,
+    name: "",
+    argc: 0,
+    out: s.out ++ choose(fresh, [{name: s.name, argc: s.argc}], []),
+    seen: choose(fresh, put(s.name, 1, s.seen), s.seen)
+  }
+
+def scan_param = fn(s, tok) =>
+  choose(tok == ")",
+    emit_func(s),
+    choose(tok == "double",
+      {phase: 3, name: s.name, argc: s.argc + 1,
+       out: s.out, seen: s.seen},
+      choose((tok == ",") + (tok == "void") + is_ident(tok),
+        s,
+        reset_scan(s))))
+
+def scan_step = fn(s, tok) =>
+  choose(s.phase == 0,
+    choose(tok == "double", start_double(s), s),
+    choose(s.phase == 1,
+      choose(is_ident(tok) * (tok != "double"),
+        {phase: 2, name: tok, argc: 0, out: s.out, seen: s.seen},
+        choose(tok == "double", start_double(s), reset_scan(s))),
+      choose(s.phase == 2,
+        choose(tok == "(",
+          {phase: 3, name: s.name, argc: 0, out: s.out, seen: s.seen},
+          choose(tok == "double", start_double(s), reset_scan(s))),
+        choose(s.phase == 3,
+          scan_param(s, tok),
+          choose(tok == ";", reset_scan(s), s)))))
+
+def scan_functions = fn(tokens) =>
+  foldl(scan_step,
+    {phase: 0, name: "", argc: 0, out: [], seen: empty_dict},
+    tokens).out
+
+# ---------------------------------------------------------------------------
+# Code generation and command line
+# ---------------------------------------------------------------------------
+
+def rill_def = fn(func) =>
+  let name = func.name in
+  let argc = func.argc in
+  let names = map(fn(i) => "a" ++ str(i), range(argc)) in
+  choose(argc == 0,
+    "def " ++ name ++ " = c_call_num(\"" ++ name ++ "\", [])",
+    "def " ++ name ++ " = fn(" ++ join(", ", names) ++ ") => c_call_num(\""
+      ++ name ++ "\", [" ++ join(", ", names) ++ "])")
+
+def parse_options = fn(args) =>
+  foldl(fn(s, i) =>
+    let a = at(i, "", args) in
+    let next = at(i + 1, "", args) in
+    choose(s.skip,
+      {rest: s.rest, link: s.link, cxx: s.cxx, skip: 0},
+      choose(a == "--link",
+        {rest: s.rest, link: next, cxx: s.cxx, skip: 1},
+        choose(a == "--cxx",
+          {rest: s.rest, link: s.link, cxx: 1, skip: 0},
+          {rest: s.rest ++ [a], link: s.link, cxx: s.cxx, skip: 0}))),
+    {rest: [], link: "", cxx: 0, skip: 0},
+    range(length(args)))
+
+def render = fn(funcs, link, cxx) =>
+  let link_lines = choose(length(link) > 0, ["# rillh-link: " ++ link], []) in
+  let cxx_lines = choose(cxx, ["# rillh-cxx"], []) in
+  let lines = link_lines ++ cxx_lines ++ map(rill_def, funcs) in
+  join("\n", lines) ++ "\n"
+
+def main = fn(cli_args) =>
+  let opts = parse_options(cli_args) in
+  let input_path = first("", opts.rest) in
+  let output_path = at(1, "", opts.rest) in
+  let wants_stdin = input_path == "-" in
+  let has_input = length(input_path) > 0 in
+  let read_flag = has_input * (1 - wants_stdin) in
+  let stdin_text = io_read_stdin_text(wants_stdin) in
+  let file_text = io_read_text(read_flag, input_path, "") in
+  let source = choose(wants_stdin, stdin_text, file_text) in
+  let functions = source |> no_preprocessor |> tokenize |> scan_functions in
+  let text = render(functions, opts.link, opts.cxx) in
+  let has_output = (length(output_path) > 0) * (output_path != "-") in
+  let write_ok = io_write_text(has_output * has_input, output_path, text) in
+  let stdout_ok = io_stdout(has_input * (1 - has_output), text) in
+  let error = choose(has_input, "", "missing header path\n") in
+  let complained = io_stderr(1 - has_input, "rillh: " ++ error) in
+  io_set_exit(1 - has_input)
+
+main(args)

@@ -1,0 +1,5 @@
+# Example BALL governor (.rillgov), compiled into a native program.
+# A value of 0 means no limit.
+?malloc_limit = 65536
+?thread_limit = 4
+?hardened = 1

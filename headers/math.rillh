@@ -1,0 +1,25 @@
+# math.rillh - native BALL header for the C math library (libm).
+# Use with bounce.rill: --header subprojects/compiler/headers/math.rillh
+# rillh-link: m
+
+def sin = fn(x) => c_call_num("sin", [x])
+def cos = fn(x) => c_call_num("cos", [x])
+def tan = fn(x) => c_call_num("tan", [x])
+def asin = fn(x) => c_call_num("asin", [x])
+def acos = fn(x) => c_call_num("acos", [x])
+def atan = fn(x) => c_call_num("atan", [x])
+def atan2 = fn(y, x) => c_call_num("atan2", [y, x])
+def sinh = fn(x) => c_call_num("sinh", [x])
+def cosh = fn(x) => c_call_num("cosh", [x])
+def tanh = fn(x) => c_call_num("tanh", [x])
+def exp = fn(x) => c_call_num("exp", [x])
+def log = fn(x) => c_call_num("log", [x])
+def log10 = fn(x) => c_call_num("log10", [x])
+def sqrt = fn(x) => c_call_num("sqrt", [x])
+def cbrt = fn(x) => c_call_num("cbrt", [x])
+def pow = fn(x, y) => c_call_num("pow", [x, y])
+def fmod = fn(x, y) => c_call_num("fmod", [x, y])
+def floor = fn(x) => c_call_num("floor", [x])
+def ceil = fn(x) => c_call_num("ceil", [x])
+def round = fn(x) => c_call_num("round", [x])
+def hypot = fn(x, y) => c_call_num("hypot", [x, y])

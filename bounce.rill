@@ -1,0 +1,654 @@
+# bounce.rill - the BALL compiler and native code generator for BALL.
+#
+# Written only in BALL: no host code, no loops, no branches, no recursion.
+# It compiles arithmetic BALL expressions into stack bytecode and runs that
+# bytecode on a stack VM written in BALL.  It can also emit a static x86-64
+# Linux ELF64 executable with direct machine code for the expression.
+#
+# For an existing source file, --native OUTPUT FILE.rill parses the expanded
+# source and writes a static x86-64 Linux executable with generated machine
+# code for every BALL expression.  The code calls exported runtime helpers for
+# values and builtins; the binary carries no BALL bytecode or source.  This
+# includes bounce.rill itself, so the compiler compiles its own source to
+# an identical native stage-2 binary.  Top-level ?include directives such as
+#   ?include = [file.rillh, other.rill]
+# expand relative to the source file, and included .rillh headers bring their
+# link directives into the native link step.  A file can add search directories
+# with ?include_path = [dir, ...], and the CLI accepts -I DIR or --include-path DIR.
+# A .rillgov governor (?governor = [file.rillgov] or --governor FILE) is
+# compiled into the program as malloc_limit, thread_limit, and hardened markers.
+#
+# Supported expression input:
+#   numbers (digits and at most one dot), + - * / %, unary minus, parentheses
+#
+# CLI:
+#   python3 ball subprojects/compiler/bounce.rill '1 + 2 * 3'
+#   python3 ball subprojects/compiler/bounce.rill --code-only '1 + 2 * 3'
+#   python3 ball subprojects/compiler/bounce.rill --native OUTPUT '1 + 2 * 3'
+#   python3 ball subprojects/compiler/bounce.rill --native OUTPUT FILE.rill
+#   python3 ball subprojects/compiler/bounce.rill --native OUTPUT --header H.rillh \
+#     FILE.rill
+#   python3 ball subprojects/compiler/bounce.rill --native OUTPUT -I DIR FILE.rill
+#   python3 ball subprojects/compiler/bounce.rill --native OUTPUT --link m \
+#     --cxx --header H.rillh FILE.rill
+#   printf '7 %% 4 + 1\n' | python3 ball subprojects/compiler/bounce.rill -
+#
+# Result of compile(source):
+#   {ok: 1 or 0, code: [...], value: number, error: "" or text}
+#
+# An instruction is a record {op: text, value: number}.  The ops are "push",
+# "neg", "+", "-", "*", "/", and "%".
+#
+# "choose" is selection without an if: it picks one of two already-evaluated
+# values with the list index builtin "at".  The flag must be 0 or 1.
+
+def choose = fn(flag, yes, no) => at(flag, no, [no, yes])
+
+def one_of = fn(x, xs) => xs |> any(fn(y) => y == x)
+
+def digit_chars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+def op_chars = ["+", "-", "*", "/", "%"]
+
+def is_digit = fn(c) => one_of(c, digit_chars)
+def is_space = fn(c) => one_of(c, [" ", "\t", "\n", "\r"])
+def is_op = fn(tok) => one_of(tok, op_chars)
+def is_num_char = fn(c) => max(is_digit(c), c == ".")
+def is_symbol = fn(c) => max(is_op(c), max(c == "(", c == ")"))
+
+# ---------------------------------------------------------------------------
+# Tokenizer: string -> {tokens: [text], current: text, bad: number}
+# ---------------------------------------------------------------------------
+
+def tok_flush = fn(st) =>
+  let has_token = length(st.current) > 0 in
+  {
+    tokens: st.tokens ++ map(fn(ignored) => st.current, range(has_token)),
+    current: "",
+    bad: st.bad
+  }
+
+def tok_emit = fn(st, tok) =>
+  let flushed = tok_flush(st) in
+  {tokens: flushed.tokens ++ [tok], current: "", bad: flushed.bad}
+
+def tok_step = fn(st, c) =>
+  choose(is_space(c),
+    choose(length(st.current) > 0, tok_flush(st), st),
+    choose(is_num_char(c),
+      {tokens: st.tokens, current: st.current ++ c, bad: st.bad},
+      choose(is_symbol(c),
+        tok_emit(st, c),
+        let flushed = tok_flush(st) in
+        {tokens: flushed.tokens, current: "", bad: flushed.bad + 1})))
+
+def tokenize = fn(source) =>
+  source
+    |> chars
+    |> foldl(tok_step, {tokens: [], current: "", bad: 0})
+    |> tok_flush
+
+# ---------------------------------------------------------------------------
+# Shunting-yard: tokens -> {out: [instruction], ops: [text], err: 0/1, expect: 0/1}
+#
+# "expect" is 1 when the next token must start an operand (start, after an
+# operator, or after "(").  A "-" in that position becomes unary "u-".
+# ---------------------------------------------------------------------------
+
+def count_if = fn(xs, pred) => foldl(fn(n, x) => n + pred(x), 0, xs)
+
+def valid_number = fn(tok) =>
+  let cs = chars(tok) in
+  let dots = count_if(cs, fn(c) => c == ".") in
+  let digits = count_if(cs, is_digit) in
+  (dots <= 1) * (digits > 0)
+
+def prec_table = empty_dict
+  |> put("+", 1)
+  |> put("-", 1)
+  |> put("*", 2)
+  |> put("/", 2)
+  |> put("%", 2)
+  |> put("u-", 3)
+
+def prec = fn(tok) => get(tok, 0, prec_table)
+
+def push_inst = fn(value) => {op: "push", value: value}
+
+def op_inst = fn(tok) =>
+  choose(tok == "u-", {op: "neg", value: 0}, {op: tok, value: 0})
+
+def pop_op = fn(st) =>
+  let top = first("", st.ops) in
+  {
+    out: st.out ++ [op_inst(top)],
+    ops: drop(1, st.ops),
+    err: st.err,
+    expect: st.expect
+  }
+
+def should_pop = fn(top, tok) =>
+  (top != "(")
+    * max(prec(top) > prec(tok),
+          (prec(top) == prec(tok)) * (tok != "u-"))
+
+def pop_for = fn(st, tok) =>
+  foldl(fn(s, ignored) =>
+    let go = (length(s.ops) > 0) * should_pop(first("", s.ops), tok) in
+    choose(go, pop_op(s), s),
+    st,
+    range(length(st.ops) + 1))
+
+def pop_until_lparen = fn(st) =>
+  foldl(fn(s, ignored) =>
+    let go = (length(s.ops) > 0) * (first("", s.ops) != "(") in
+    choose(go, pop_op(s), s),
+    st,
+    range(length(st.ops) + 1))
+
+def handle_op = fn(st, tok) =>
+  let unary = (tok == "-") * st.expect in
+  let bad = st.expect * (1 - unary) in
+  let real = choose(unary, "u-", tok) in
+  let s = pop_for(st, real) in
+  {
+    out: s.out,
+    ops: choose(bad, s.ops, [real] ++ s.ops),
+    err: max(s.err, bad),
+    expect: 1
+  }
+
+def handle_close = fn(st) =>
+  let s = pop_until_lparen(st) in
+  let ok = first("", s.ops) == "(" in
+  {
+    out: s.out,
+    ops: drop(1, s.ops),
+    err: max(max(s.err, 1 - ok), st.expect),
+    expect: 0
+  }
+
+def parse_step = fn(st, tok) =>
+  let c = first("?", tok) in
+  let is_number = max(is_digit(c), c == ".") in
+  let as_number = {
+    out: st.out ++ [push_inst(num(tok))],
+    ops: st.ops,
+    err: max(st.err, max(1 - st.expect, 1 - valid_number(tok))),
+    expect: 0
+  } in
+  let as_lparen = {
+    out: st.out,
+    ops: ["("] ++ st.ops,
+    err: max(st.err, 1 - st.expect),
+    expect: 1
+  } in
+  choose(is_number, as_number,
+    choose(tok == "(", as_lparen,
+      choose(tok == ")", handle_close(st),
+        choose(is_op(tok), handle_op(st, tok),
+          {out: st.out, ops: st.ops, err: 1, expect: st.expect}))))
+
+def finish = fn(st) =>
+  let s = foldl(fn(s, ignored) =>
+    let go = (length(s.ops) > 0) * (first("(", s.ops) != "(") in
+    choose(go, pop_op(s), s),
+    st,
+    range(length(st.ops) + 1)) in
+  {
+    out: s.out,
+    ops: s.ops,
+    err: max(s.err, choose(length(s.ops) > 0, 1, 0)),
+    expect: s.expect
+  }
+
+# ---------------------------------------------------------------------------
+# Stack VM: postfix instructions -> number
+# ---------------------------------------------------------------------------
+
+def binary = fn(op, a, b) =>
+  choose(op == "+", a + b,
+    choose(op == "-", a - b,
+      choose(op == "*", a * b,
+        choose(op == "/", a / b,
+          choose(op == "%", a % b, 0)))))
+
+def vm_step = fn(stack, inst) =>
+  let op = inst.op in
+  choose(op == "push",
+    [inst.value] ++ stack,
+    choose(op == "neg",
+      [-first(0, stack)] ++ drop(1, stack),
+      [binary(op, at(1, 0, stack), first(0, stack))] ++ drop(2, stack)))
+
+def run = fn(code) => first(0, foldl(vm_step, [], code))
+
+# ---------------------------------------------------------------------------
+# Compiler entry points
+# ---------------------------------------------------------------------------
+
+def compile = fn(source) =>
+  let tokenized = tokenize(source) in
+  let st = foldl(parse_step, {out: [], ops: [], err: 0, expect: 1},
+                 tokenized.tokens) in
+  let final = finish(st) in
+  let ok = (tokenized.bad == 0)
+    * (final.err == 0)
+    * (length(final.ops) == 0)
+    * (length(final.out) > 0)
+    * (final.expect == 0) in
+  {
+    ok: ok,
+    code: choose(ok, final.out, []),
+    value: choose(ok, run(final.out), 0),
+    error: choose(ok, "", "invalid expression")
+  }
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+def inst_line = fn(inst) =>
+  choose(inst.op == "push", "push " ++ str(inst.value), inst.op)
+
+def format_code = fn(code) =>
+  code
+    |> map(inst_line)
+    |> join("\n")
+
+# ---------------------------------------------------------------------------
+# Native x86-64 machine-code backend
+#
+# Every supported input is a constant arithmetic expression, so the optimizer
+# folds the whole expression to one value.  The backend then emits a small
+# static Linux ELF64 executable.  Its machine code uses the write and exit
+# system calls directly, so it has no interpreter and no shared libraries.
+#
+# CLI:  --native OUTPUT EXPR   write an executable ELF64 file to OUTPUT
+# ---------------------------------------------------------------------------
+
+def bytes_le = fn(n) =>
+  let b0 = n % 256 in
+  let n1 = (n - b0) / 256 in
+  let b1 = n1 % 256 in
+  let n2 = (n1 - b1) / 256 in
+  let b2 = n2 % 256 in
+  let n3 = (n2 - b2) / 256 in
+  let b3 = n3 % 256 in
+  [b0, b1, b2, b3]
+
+def u16_le = fn(n) =>
+  let b0 = n % 256 in
+  [b0, ((n - b0) / 256) % 256]
+
+def u64_le = fn(n) => bytes_le(n) ++ [0, 0, 0, 0]
+
+def elf_header = fn(entry) =>
+  [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  ++ u16_le(2) ++ u16_le(62) ++ bytes_le(1)
+  ++ u64_le(entry) ++ u64_le(64) ++ u64_le(0)
+  ++ bytes_le(0)
+  ++ u16_le(64) ++ u16_le(56) ++ u16_le(1)
+  ++ u16_le(0) ++ u16_le(0) ++ u16_le(0)
+
+def elf_program_header = fn(size) =>
+  bytes_le(1) ++ bytes_le(5)
+  ++ u64_le(0) ++ u64_le(4194304) ++ u64_le(4194304)
+  ++ u64_le(size) ++ u64_le(size) ++ u64_le(4096)
+
+def ascii_table = empty_dict
+  |> put("0", 48) |> put("1", 49) |> put("2", 50) |> put("3", 51)
+  |> put("4", 52) |> put("5", 53) |> put("6", 54) |> put("7", 55)
+  |> put("8", 56) |> put("9", 57)
+  |> put(".", 46) |> put("-", 45) |> put("+", 43) |> put(" ", 32)
+  |> put(":", 58) |> put("\n", 10)
+  |> put("a", 97) |> put("e", 101) |> put("l", 108)
+  |> put("u", 117) |> put("v", 118) |> put("i", 105)
+  |> put("n", 110) |> put("f", 102)
+
+def ascii_bytes = fn(text) =>
+  text |> chars |> map(fn(c) => get(c, 0, ascii_table))
+
+def native_elf = fn(value) =>
+  let message = "value: " ++ str(value) ++ "\n" in
+  let body = ascii_bytes(message) in
+  let msg_len = length(body) in
+  let code_len = 33 in
+  let msg_offset = 120 + code_len in
+  let lea_next = 120 + 17 in
+  let disp = msg_offset - lea_next in
+  let code =
+    [184, 1, 0, 0, 0]
+      ++ [191, 1, 0, 0, 0]
+      ++ [72, 141, 53] ++ bytes_le(disp)
+      ++ [186] ++ bytes_le(msg_len)
+      ++ [15, 5]
+      ++ [184, 60, 0, 0, 0]
+      ++ [49, 255]
+      ++ [15, 5] in
+  let size = 120 + code_len + msg_len in
+  elf_header(4194424) ++ elf_program_header(size) ++ code ++ body
+
+# The self-hosting native image is the runtime ELF plus a new load segment
+# with generated machine code and read-only data.  A trailer carries a clean
+# copy of the runtime template, so a self-hosted compiler rebuilds the same
+# image byte for byte.
+
+def native_marker = [
+  10, 82, 73, 76, 76, 95, 78, 65, 84, 73, 86, 69, 95,
+  83, 79, 85, 82, 67, 69, 95, 86, 49, 10
+]
+
+def starts_with = fn(prefix, s) =>
+  let n = length(prefix) in
+  (length(s) >= n) * (take(n, s) == prefix)
+
+def after_prefix = fn(prefix, s) =>
+  choose(starts_with(prefix, s), trim(drop(length(prefix), s)), "")
+
+def header_libs = fn(text) =>
+  text |> split("\n")
+    |> keep(fn(line) => starts_with("# rillh-link:", trim(line)))
+    |> map(fn(line) => after_prefix("# rillh-link:", trim(line)))
+    |> keep(fn(name) => length(name) > 0)
+
+def header_has_cxx = fn(text) =>
+  text |> split("\n")
+    |> any(fn(line) => starts_with("# rillh-cxx", trim(line)))
+
+def ends_with = fn(suffix, s) =>
+  let n = length(suffix) in
+  (length(s) >= n) * (drop(length(s) - n, s) == suffix)
+
+def directive_items = fn(name, line) =>
+  let t = trim(line) in
+  let eq_parts = split("=", t) in
+  let lhs = trim(first("", eq_parts)) in
+  let rhs = trim(join("=", drop(1, eq_parts))) in
+  let valid = (lhs == name) * (length(eq_parts) >= 2)
+    * starts_with("[", rhs) * ends_with("]", rhs) * (length(rhs) >= 2) in
+  let inner = take(length(rhs) - 2, drop(1, rhs)) in
+  let items = inner |> split(",") |> map(trim)
+    |> keep(fn(x) => length(x) > 0)
+    |> map(fn(x) => choose(
+      (length(x) >= 2) * (first("", x) == "\"") * (last("", x) == "\""),
+      drop(1, take(length(x) - 1, x)),
+      x)) in
+  choose(valid, items, [])
+
+def include_paths = fn(line) => directive_items("?include", line)
+def search_paths = fn(line) => directive_items("?include_path", line)
+def governor_paths = fn(line) => directive_items("?governor", line)
+
+def governor_line = fn(line) =>
+  let raw = trim(line) in
+  let body = trim(first("", split("#", raw))) in
+  let parts = split("=", body) in
+  let lhs = trim(first("", parts)) in
+  let rhs = trim(join("=", drop(1, parts))) in
+  let clean_lhs = choose(starts_with("?", lhs), drop(1, lhs), lhs) in
+  let canonical = choose(
+    (clean_lhs == "malloc_limit") + (clean_lhs == "malloc"), "malloc_limit",
+    choose((clean_lhs == "thread_limit") + (clean_lhs == "threads"),
+      "thread_limit",
+      choose(clean_lhs == "hardened", "hardened", ""))) in
+  let digits = (length(rhs) > 0)
+    * all(fn(c) => one_of(c, digit_chars), chars(rhs)) in
+  let hardened_ok = min(1, (canonical != "hardened")
+    + ((rhs == "0") + (rhs == "1"))) in
+  let valid = (length(parts) >= 2) * (canonical != "") * digits
+    * hardened_ok in
+  choose(body == "", {ok: 1, marker: "", error: ""},
+    choose(starts_with("#", raw), {ok: 1, marker: "", error: ""},
+      choose(valid,
+        {ok: 1, marker: "# rillgov: " ++ canonical ++ "=" ++ rhs, error: ""},
+        {ok: 0, marker: "", error: "invalid governor directive: " ++ raw})))
+
+def governor_file_markers = fn(path) =>
+  choose(io_exists(path),
+    let text = io_read_text(1, path, "") in
+    let parsed = map(governor_line, split("\n", text)) in
+    let errors = parsed |> map(fn(r) => r.error)
+      |> keep(fn(e) => length(e) > 0) in
+    choose(length(errors) > 0,
+      {ok: 0, lines: [], error: first("", errors)},
+      {ok: 1,
+       lines: parsed |> map(fn(r) => r.marker)
+         |> keep(fn(m) => length(m) > 0),
+       error: ""}),
+    {ok: 0, lines: [], error: "cannot include governor " ++ path})
+
+def dir_of = fn(path) =>
+  let parts = split("/", path) in
+  choose(length(parts) > 1,
+    join("/", take(length(parts) - 1, parts)),
+    ".")
+
+def resolve_dir = fn(base, d) =>
+  choose(starts_with("/", d), d, dir_of(base) ++ "/" ++ d)
+
+def resolve_include = fn(base, inc, search) =>
+  let local = dir_of(base) ++ "/" ++ inc in
+  let candidates = [local] ++ map(fn(d) => d ++ "/" ++ inc, search) in
+  choose(starts_with("/", inc), inc,
+    choose(io_exists(local), local,
+      let found = keep(fn(p) => io_exists(p), candidates) in
+      choose(length(found) > 0, first("", found), local)))
+
+def expand_step = fn(s, ignored) =>
+  choose(length(s.work) == 0, s,
+    let item = first({kind: 0, text: "", base: ""}, s.work) in
+    let rest = drop(1, s.work) in
+    choose(s.error != "",
+      {work: [], out: s.out, seen: s.seen, search: s.search, error: s.error},
+      choose(item.kind == 2,
+        let gov = governor_file_markers(item.text) in
+        choose(gov.ok,
+          {work: map(fn(m) => {kind: 0, text: m, base: ""}, gov.lines)
+             ++ rest,
+           out: s.out, seen: s.seen, search: s.search, error: s.error},
+          {work: [], out: s.out, seen: s.seen, search: s.search,
+           error: gov.error}),
+        choose(item.kind == 1,
+          choose(has(item.text, s.seen),
+            {work: [], out: s.out, seen: s.seen, search: s.search,
+             error: "include cycle: " ++ item.text},
+            choose(io_exists(item.text),
+              let text = io_read_text(1, item.text, "") in
+              let pieces = map(fn(line) => {kind: 0, text: line, base: item.text},
+                split("\n", text)) in
+              {work: pieces ++ rest, out: s.out,
+               seen: put(item.text, 1, s.seen), search: s.search,
+               error: s.error},
+              {work: [], out: s.out, seen: s.seen, search: s.search,
+               error: "cannot include " ++ item.text})),
+          let paths = include_paths(item.text) in
+          let govs = governor_paths(item.text) in
+          let dirs = search_paths(item.text) in
+          let resolved_dirs = map(fn(d) => resolve_dir(item.base, d), dirs) in
+          choose(length(dirs) > 0,
+            {work: rest, out: s.out, seen: s.seen,
+             search: resolved_dirs ++ s.search, error: s.error},
+            choose(length(govs) > 0,
+              let additions = map(fn(p) =>
+                {kind: 2, text: resolve_include(item.base, p, s.search),
+                 base: ""}, govs) in
+              {work: additions ++ rest, out: s.out, seen: s.seen,
+               search: s.search, error: s.error},
+              choose(length(paths) > 0,
+                let additions = map(fn(p) =>
+                  {kind: 1, text: resolve_include(item.base, p, s.search),
+                   base: ""}, paths) in
+                {work: additions ++ rest, out: s.out, seen: s.seen,
+                 search: s.search, error: s.error},
+                {work: rest, out: s.out ++ [item.text], seen: s.seen,
+                 search: s.search, error: s.error})))))))
+
+def expand_source = fn(flag, base, text, search) =>
+  let lines = split("\n", text) in
+  let initial = {
+    work: map(fn(line) => {kind: 0, text: line, base: base}, lines),
+    out: [], seen: empty_dict, search: search, error: ""
+  } in
+  let budget = max(5000, length(lines) * 4) in
+  let st = foldl(expand_step, initial, range(flag * budget)) in
+  let finished = (length(st.work) == 0) * (st.error == "") in
+  let limit_error = choose(length(st.work) == 0, "",
+    "include expansion limit reached") in
+  let error = choose(st.error == "", limit_error, st.error) in
+  choose(flag,
+    {ok: finished, text: join("\n", st.out), error: error},
+    {ok: 1, text: text, error: ""})
+
+def parse_options = fn(args) =>
+  foldl(fn(s, i) =>
+    let a = at(i, "", args) in
+    let next = at(i + 1, "", args) in
+    choose(s.skip,
+      {rest: s.rest, headers: s.headers, libs: s.libs, cxx: s.cxx,
+       search: s.search, governors: s.governors, skip: 0},
+      choose(a == "--header",
+        {rest: s.rest, headers: s.headers ++ [next], libs: s.libs,
+         cxx: s.cxx, search: s.search, governors: s.governors, skip: 1},
+        choose(a == "--link",
+          {rest: s.rest, headers: s.headers, libs: s.libs ++ [next],
+           cxx: s.cxx, search: s.search, governors: s.governors, skip: 1},
+          choose(a == "--governor",
+            {rest: s.rest, headers: s.headers, libs: s.libs, cxx: s.cxx,
+             search: s.search, governors: s.governors ++ [next], skip: 1},
+            choose(starts_with("--governor=", a),
+              {rest: s.rest, headers: s.headers, libs: s.libs, cxx: s.cxx,
+               search: s.search,
+               governors: s.governors ++ [drop(11, a)], skip: 0},
+              choose((a == "-I") + (a == "--include-path"),
+                {rest: s.rest, headers: s.headers, libs: s.libs,
+                 cxx: s.cxx, search: s.search ++ [next],
+                 governors: s.governors, skip: 1},
+                choose(starts_with("-I", a) * (length(a) > 2),
+                  {rest: s.rest, headers: s.headers, libs: s.libs,
+                   cxx: s.cxx, search: s.search ++ [drop(2, a)],
+                   governors: s.governors, skip: 0},
+                  choose(starts_with("--include-path=", a),
+                    {rest: s.rest, headers: s.headers, libs: s.libs,
+                     cxx: s.cxx,
+                     search: s.search ++ [drop(15, a)],
+                     governors: s.governors, skip: 0},
+                    choose(a == "--cxx",
+                      {rest: s.rest, headers: s.headers, libs: s.libs, cxx: 1,
+                       search: s.search, governors: s.governors, skip: 0},
+                      {rest: s.rest ++ [a], headers: s.headers, libs: s.libs,
+                       cxx: s.cxx, search: s.search,
+                       governors: s.governors, skip: 0}))))))))),
+    {rest: [], headers: [], libs: [], cxx: 0, search: [], governors: [],
+     skip: 0},
+    range(length(args)))
+
+def compile_main = fn(cli_args) =>
+  let first_arg = at(0, "", cli_args) in
+  let native_flag = first_arg == "--native" in
+  let native_output = at(1, "", cli_args) in
+  let native_args_ok = (length(cli_args) >= 3) * (native_output != "-") in
+  let native_mode = native_flag * native_args_ok in
+  let native_ok_args = (1 - native_flag) + native_flag * native_args_ok in
+  let picked = choose(native_mode, drop(2, cli_args), cli_args) in
+  let parsed = parse_options(picked) in
+  let code_only = parsed.rest |> any(fn(a) => a == "--code-only") in
+  let rest = keep(fn(a) => a != "--code-only", parsed.rest) in
+  let has_expr = length(rest) > 0 in
+  let expr_arg = first("", rest) in
+  let wants_stdin = has_expr * (expr_arg == "-") in
+  let source_is_file = native_mode * has_expr
+    * (expr_arg != "-") * io_exists(expr_arg) in
+  let stdin_text = io_read_stdin_text(wants_stdin) in
+  let file_text = io_read_text(source_is_file, expr_arg, "") in
+  let source = choose(wants_stdin, stdin_text,
+    choose(source_is_file, file_text, expr_arg)) in
+  let header_raw = map(fn(h) => io_read_text(1, h, ""), parsed.headers) in
+  let header_results = map(fn(i) =>
+    expand_source(1, at(i, "", parsed.headers), at(i, "", header_raw),
+      parsed.search),
+    range(length(parsed.headers))) in
+  let header_texts = map(fn(r) => r.text, header_results) in
+  let header_errors = header_results |> map(fn(r) => r.error)
+    |> keep(fn(e) => length(e) > 0) in
+  let header_ok = length(header_errors) == 0 in
+  let header_blob = join("\n", header_texts) in
+  let cli_gov_results = map(governor_file_markers, parsed.governors) in
+  let cli_gov_errors = cli_gov_results |> map(fn(r) => r.error)
+    |> keep(fn(e) => length(e) > 0) in
+  let cli_gov_ok = length(cli_gov_errors) == 0 in
+  let cli_gov_blob = join("\n",
+    flatten(map(fn(r) => r.lines, cli_gov_results))) in
+  let gov_prefix = choose(length(cli_gov_blob) > 0,
+    cli_gov_blob ++ "\n", "") in
+  let source_expand_flag = max(source_is_file,
+    native_mode * wants_stdin * (length(source) > 0)) in
+  let source_base = choose(source_is_file, expr_arg, "") in
+  let expanded = expand_source(source_expand_flag, source_base, source,
+    parsed.search) in
+  let expanded_source = expanded.text in
+  let source_libs = header_libs(expanded_source) in
+  let directive_libs = flatten(map(header_libs, header_texts)) ++ source_libs in
+  let directive_cxx = max(header_texts |> any(header_has_cxx),
+    header_has_cxx(expanded_source)) in
+  let libs = parsed.libs ++ directive_libs in
+  let cxx = max(parsed.cxx, directive_cxx) in
+  let link_requested = max(length(libs) > 0, cxx) in
+  let compile_source = choose(source_is_file, "", source) in
+  let result = compile(compile_source) in
+  let stdin_program = native_mode * wants_stdin * (1 - result.ok)
+    * (length(source) > 0) in
+  let program_mode = max(source_is_file, stdin_program) in
+  let program_source = gov_prefix ++ header_blob
+    ++ choose(length(header_blob) > 0, "\n" ++ expanded_source,
+      expanded_source) in
+  let embed_source = choose(program_mode, program_source, source) in
+  let source_ok = native_ok_args * has_expr in
+  let compiled_plain = io_native_compile(
+    program_mode * (1 - link_requested), program_source) in
+  let compiled_linked = io_native_compile_linked(
+    program_mode * link_requested, program_source, libs, cxx) in
+  let self_native = choose(link_requested, compiled_linked, compiled_plain) in
+  let file_ok = length(self_native) > 0 in
+  let expand_ok = expanded.ok * header_ok * cli_gov_ok in
+  let input_ok = choose(program_mode, file_ok * expand_ok, result.ok) in
+  let target_ok = (1 - native_mode) + native_mode * (arch == "x86_64") in
+  let ok = source_ok * input_ok * target_ok in
+  let base_ok = source_ok * input_ok in
+  let runtime_error = choose(link_requested, "cannot link native runtime",
+    "cannot read native runtime") in
+  let expand_error = choose(expanded.error != "", expanded.error,
+    choose(length(header_errors) > 0, first("include error", header_errors),
+      choose(expanded.ok, first("governor error", cli_gov_errors),
+        "include error"))) in
+  let error = choose(base_ok,
+    choose(target_ok, "", "native code generation needs an x86_64 Linux host"),
+    choose(source_ok,
+      choose(program_mode,
+        choose(file_ok,
+          choose(expand_ok, "", expand_error),
+          runtime_error),
+        result.error),
+      choose(native_flag * (1 - native_args_ok),
+        "native mode needs a file path and an expression",
+        "missing expression"))) in
+  let lines = format_code(result.code) in
+  let report = choose(code_only,
+    lines ++ "\n",
+    "bytecode:\n  " ++ join("\n  ", map(inst_line, result.code))
+      ++ "\nvalue: " ++ str(result.value) ++ "\n") in
+  let native_bytes = choose(program_mode, self_native,
+    native_elf(result.value)) in
+  let write_flag = native_mode * ok in
+  let wrote_bin = io_write_bytes(write_flag, native_output, native_bytes) in
+  let chmod_ok = io_chmod(write_flag * wrote_bin, native_output, 493) in
+  let artifact_ok = (1 - native_mode) + native_mode * wrote_bin * chmod_ok in
+  let success = ok * artifact_ok in
+  let report_flag = (1 - native_mode) * ok in
+  let wrote = io_stdout(report_flag, report) in
+  let complained = io_stderr(1 - ok, "bounce: " ++ error ++ "\n") in
+  let chmod_failed = native_mode * ok * wrote_bin * (1 - chmod_ok) in
+  let chmod_message = io_stderr(chmod_failed,
+    "inlangc: cannot make native output executable\n") in
+  io_set_exit(1 - success)
+
+compile_main(args)

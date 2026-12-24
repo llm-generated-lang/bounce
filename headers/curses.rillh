@@ -1,0 +1,46 @@
+# curses.rillh - native BALL bindings for the system curses library.
+# Use with bounce.rill: --header subprojects/compiler/headers/curses.rillh
+# rillh-link: ncurses
+
+# Screen setup and shutdown.  Curses has no-argument functions, so these
+# wrappers take one ignored argument: initscr(1), endwin(1), refresh(1).
+def initscr = fn(ignored) => c_call_int("initscr", [])
+def endwin = fn(ignored) => c_call_int("endwin", [])
+def cbreak = fn(ignored) => c_call_int("cbreak", [])
+def nocbreak = fn(ignored) => c_call_int("nocbreak", [])
+def raw = fn(ignored) => c_call_int("raw", [])
+def noraw = fn(ignored) => c_call_int("noraw", [])
+def noecho = fn(ignored) => c_call_int("noecho", [])
+def echo = fn(ignored) => c_call_int("echo", [])
+def refresh = fn(ignored) => c_call_int("refresh", [])
+def clear = fn(ignored) => c_call_int("clear", [])
+def erase = fn(ignored) => c_call_int("erase", [])
+def getch = fn(ignored) => c_call_int("getch", [])
+def curs_set = fn(mode) => c_call_int("curs_set", [mode])
+def napms = fn(ms) => c_call_int("napms", [ms])
+
+# Window queries and drawing.  A window is an opaque pointer kept as a number.
+def getmaxy = fn(win) => c_call_int("getmaxy", [win])
+def getmaxx = fn(win) => c_call_int("getmaxx", [win])
+def keypad = fn(win, on) => c_call_int("keypad", [win, on])
+def move = fn(y, x) => c_call_int("move", [y, x])
+def addstr = fn(text) => c_call_int("addstr", [text])
+def mvaddstr = fn(y, x, text) => c_call_int("mvaddstr", [y, x, text])
+def attron = fn(attr) => c_call_int("attron", [attr])
+def attroff = fn(attr) => c_call_int("attroff", [attr])
+def bkgd = fn(ch) => c_call_int("bkgd", [ch])
+
+# Common key codes returned by getch.
+def KEY_DOWN = 258
+def KEY_UP = 259
+def KEY_LEFT = 260
+def KEY_RIGHT = 261
+def KEY_HOME = 262
+def KEY_BACKSPACE = 263
+def KEY_F0 = 264
+def KEY_DC = 330
+def KEY_IC = 331
+def KEY_NPAGE = 338
+def KEY_PPAGE = 339
+def KEY_ENTER = 343
+def KEY_RESIZE = 410
