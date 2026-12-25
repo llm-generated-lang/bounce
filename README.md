@@ -24,18 +24,34 @@ python3 ball subprojects/compiler/bounce.rill --native stage1 subprojects/compil
 ./stage1 '1 + 2 * 3'
 ```
 
+## Bootstrap with ballc
+
+`ballc` is the C bootstrap interpreter and native backend. It can run
+`bounce.rill` and build a native `bounce` and Rill without Python:
+
+```
+make -C ballc
+ballc/ballc bounce.rill --native /tmp/bounce-stage1 bounce.rill
+/tmp/bounce-stage1 --native /tmp/bounce-stage2 bounce.rill
+cmp /tmp/bounce-stage1 /tmp/bounce-stage2
+ballc/ballc bounce.rill --native /tmp/rill ../editor/rill.rill
+```
+
+In a BALL checkout, `ballc` is at `subprojects/compiler/ballc`.
+
 ## Files
 
 - `bounce.rill`: compiler, bytecode VM, x86-64 backend, linker, and CLI
+- `ballc/`: C bootstrap interpreter and native runtime, used to bootstrap bounce and Rill
 - `rillh.rill`: C header to BALL header translator
 - `headers/`: BALL headers for libm and ncurses
 - `governors/hardened.rillgov`: example governor
 - `native_runtime`: prebuilt x86-64 Linux runtime template
 
-Rebuild `native_runtime` from a BALL checkout with:
+Rebuild `native_runtime` with:
 
 ```
-make -C bootstrap/c native-runtime
+make -C ballc native-runtime
 ```
 
 ## License
