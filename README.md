@@ -44,7 +44,8 @@ In a BALL checkout, `ballc` is at `subprojects/compiler/ballc`.
 - `bounce.rill`: compiler, bytecode VM, x86-64 backend, linker, and CLI
 - `ballc/`: C bootstrap interpreter and native runtime, used to bootstrap bounce and Rill
 - `rillh.rill`: C header to BALL header translator
-- `headers/`: BALL headers for libm and ncurses
+- `headers/`: BALL headers (`std.rillh` helpers, `math.rillh` for libm, `curses.rillh` for ncurses)
+- `governors/bounce.rillgov`: resource governor for bounce and rillh
 - `governors/hardened.rillgov`: example governor
 - `native_runtime`: prebuilt x86-64 Linux runtime template
 

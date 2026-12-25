@@ -15,20 +15,15 @@
 #   python3 ball subprojects/compiler/rillh.rill HEADER [OUTPUT] [--link LIB] [--cxx]
 #   python3 ball subprojects/compiler/rillh.rill - < header.h
 
-def choose = fn(flag, yes, no) => at(flag, no, [no, yes])
-def one_of = fn(x, xs) => xs |> any(fn(y) => y == x)
-def is_space = fn(c) => one_of(c, [" ", "\t", "\n", "\r"])
+?governor = [governors/bounce.rillgov]
+?include = [headers/std.rillh]
+
 def is_ident_start = fn(c) =>
   one_of(c, chars("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"))
-def is_digit = fn(c) => one_of(c, chars("0123456789"))
 def is_ident_char = fn(c) => max(is_ident_start(c), is_digit(c))
 def is_symbol = fn(c) => one_of(c, chars("(),;*"))
 def is_ident = fn(tok) =>
   (length(tok) > 0) * is_ident_start(first("", tok))
-def starts_with = fn(prefix, s) =>
-  let n = length(prefix) in
-  (length(s) >= n) * (take(n, s) == prefix)
-
 # ---------------------------------------------------------------------------
 # Tokenizer and simple declaration scanner
 # ---------------------------------------------------------------------------

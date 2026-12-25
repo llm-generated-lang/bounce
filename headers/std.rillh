@@ -1,0 +1,26 @@
+# std.rillh - shared pure helper defs for bounce and rillh.
+# Selection uses the builtin choose; these helpers only describe values.
+
+def one_of = fn(x, xs) => xs |> any(fn(y) => y == x)
+
+def digit_chars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+def is_digit = fn(c) => one_of(c, digit_chars)
+def is_space = fn(c) => one_of(c, [" ", "\t", "\n", "\r"])
+
+def starts_with = fn(prefix, s) =>
+  let n = length(prefix) in
+  (length(s) >= n) * (take(n, s) == prefix)
+
+def ends_with = fn(suffix, s) =>
+  let n = length(suffix) in
+  (length(s) >= n) * (drop(length(s) - n, s) == suffix)
+
+def after_prefix = fn(prefix, s) =>
+  choose(starts_with(prefix, s), trim(drop(length(prefix), s)), "")
+
+def dir_of = fn(path) =>
+  let parts = split("/", path) in
+  choose(length(parts) > 1,
+    join("/", take(length(parts) - 1, parts)),
+    ".")

@@ -1,0 +1,5 @@
+# bounce.rillgov - resource governor for bounce.
+# Limits are accounting limits carried in the program.
+?malloc_limit = 67108864
+?thread_limit = 4
+?hardened = 1

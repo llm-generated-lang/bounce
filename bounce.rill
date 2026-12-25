@@ -42,15 +42,11 @@
 # "choose" is selection without an if: it picks one of two already-evaluated
 # values with the list index builtin "at".  The flag must be 0 or 1.
 
-def choose = fn(flag, yes, no) => at(flag, no, [no, yes])
+?governor = [governors/bounce.rillgov]
+?include = [headers/std.rillh]
 
-def one_of = fn(x, xs) => xs |> any(fn(y) => y == x)
-
-def digit_chars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
 def op_chars = ["+", "-", "*", "/", "%"]
 
-def is_digit = fn(c) => one_of(c, digit_chars)
-def is_space = fn(c) => one_of(c, [" ", "\t", "\n", "\r"])
 def is_op = fn(tok) => one_of(tok, op_chars)
 def is_num_char = fn(c) => max(is_digit(c), c == ".")
 def is_symbol = fn(c) => max(is_op(c), max(c == "(", c == ")"))
@@ -338,13 +334,6 @@ def native_marker = [
   83, 79, 85, 82, 67, 69, 95, 86, 49, 10
 ]
 
-def starts_with = fn(prefix, s) =>
-  let n = length(prefix) in
-  (length(s) >= n) * (take(n, s) == prefix)
-
-def after_prefix = fn(prefix, s) =>
-  choose(starts_with(prefix, s), trim(drop(length(prefix), s)), "")
-
 def header_libs = fn(text) =>
   text |> split("\n")
     |> keep(fn(line) => starts_with("# rillh-link:", trim(line)))
@@ -354,10 +343,6 @@ def header_libs = fn(text) =>
 def header_has_cxx = fn(text) =>
   text |> split("\n")
     |> any(fn(line) => starts_with("# rillh-cxx", trim(line)))
-
-def ends_with = fn(suffix, s) =>
-  let n = length(suffix) in
-  (length(s) >= n) * (drop(length(s) - n, s) == suffix)
 
 def directive_items = fn(name, line) =>
   let t = trim(line) in
@@ -416,12 +401,6 @@ def governor_file_markers = fn(path) =>
          |> keep(fn(m) => length(m) > 0),
        error: ""}),
     {ok: 0, lines: [], error: "cannot include governor " ++ path})
-
-def dir_of = fn(path) =>
-  let parts = split("/", path) in
-  choose(length(parts) > 1,
-    join("/", take(length(parts) - 1, parts)),
-    ".")
 
 def resolve_dir = fn(base, d) =>
   choose(starts_with("/", d), d, dir_of(base) ++ "/" ++ d)
