@@ -5,6 +5,9 @@ expressions into stack bytecode and x86-64 Linux machine code. It can compile
 full BALL source files, link C and C++ libraries through BALL headers
 (`.rillh`), and apply BALL governors (`.rillgov`).
 
+Part of [BALL](https://github.com/llm-generated-lang/ball), generated for
+the [llm-generated-lang research record](https://github.com/llm-generated-lang).
+
 bounce needs the BALL language runtime:
 https://github.com/llm-generated-lang/ball
 
