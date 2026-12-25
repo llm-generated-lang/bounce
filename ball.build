@@ -1,0 +1,5 @@
+# Native build targets for bounce.
+# Format: TARGET = SOURCE [bounce options...]
+
+build/bounce = bounce.rill
+build/rillh = rillh.rill
