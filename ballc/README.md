@@ -67,7 +67,7 @@ Source files support `?include`, `?include_path`, and `?governor` directives.
 `-I DIR` and `--include-path DIR` add include search directories.
 `--governor FILE` loads limits. The host builtins (`args`, `arch`, `io_*`,
 `term_*`, `event_loop`) and C call bridges (`c_call_num`, `c_call_int`) are
-present.
+present, including `io_mkdir` for creating output directories.
 
 `ballc` also contains the x86-64 native backend. When run as the tree-walking
 interpreter, it reads the `native_runtime` template next to the executable

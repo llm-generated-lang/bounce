@@ -3849,6 +3849,7 @@ static Value *bi_io_read_text(VM *vm, Value **args);
 static Value *bi_io_write_text(VM *vm, Value **args);
 static Value *bi_io_exists(VM *vm, Value **args);
 static Value *bi_io_chmod(VM *vm, Value **args);
+static Value *bi_io_mkdir(VM *vm, Value **args);
 static Value *bi_io_read_stdin_text(VM *vm, Value **args);
 static Value *bi_io_stdout(VM *vm, Value **args);
 static Value *bi_io_stderr(VM *vm, Value **args);
@@ -3920,6 +3921,7 @@ static const BuiltinSpec BUILTIN_TABLE[] = {
     {"io_write_text", 3, bi_io_write_text},
     {"io_exists", 1, bi_io_exists},
     {"io_chmod", 3, bi_io_chmod},
+    {"io_mkdir", 2, bi_io_mkdir},
     {"io_read_stdin_text", 1, bi_io_read_stdin_text},
     {"io_stdout", 2, bi_io_stdout},
     {"io_stderr", 2, bi_io_stderr},
@@ -4813,6 +4815,22 @@ static Value *bi_io_chmod(VM *vm, Value **args)
     }
     if (flag != 0.0) {
         ok = chmod(path->as.string.chars, (unsigned int)mode) == 0;
+    }
+    return make_number(vm, ok ? 1.0 : 0.0);
+}
+
+static Value *bi_io_mkdir(VM *vm, Value **args)
+{
+    double flag;
+    const Value *path;
+    int ok = 0;
+
+    if (!need_number(vm, args[0], "io_mkdir", &flag) ||
+        (path = need_string(vm, args[1], "io_mkdir")) == NULL) {
+        return NULL;
+    }
+    if (flag != 0.0) {
+        ok = mkdir(path->as.string.chars, 0755) == 0 || errno == EEXIST;
     }
     return make_number(vm, ok ? 1.0 : 0.0);
 }
